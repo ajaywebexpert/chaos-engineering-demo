@@ -880,11 +880,26 @@ jobs:
           $connectionStringProducts = ("Server=tcp:{0}.database.windows.net,1433;Initial Catalog={1};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;Authentication='Active Directory Default';" -f $env:SQL_SERVERNAME, $env:SQL_PRODUCTSDATABASENAME)
           ("{0}={1}" -f "SQL_CONNECTION_STRING_PRODUCTS", $connectionStringProducts) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+    - name: Add GitHub runner to SQL firewall
+      id: sql_firewall
+      shell: bash
+      run: |
+        runner_ip="$(curl -4 -fsS https://api.ipify.org)"
+        python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$runner_ip"
+        az sql server firewall-rule create \
+          --resource-group "$RG_NAME" \
+          --server "$SQL_SERVERNAME" \
+          --name "gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+          --start-ip-address "$runner_ip" \
+          --end-ip-address "$runner_ip" \
+          --output none
+
     - name: Seed Products DB
       uses: azure/sql-action@v2
       with:
         connection-string: ${{ env.SQL_CONNECTION_STRING_PRODUCTS }}
         path: ./src/app/ContosoTraders.Api.Products/Migration/productsdb.sql
+        skip-firewall-check: true
 
     - name: Prepare Workload User SQL
       uses: azure/powershell@v2
@@ -917,5 +932,16 @@ jobs:
       with:
         connection-string: ${{ env.SQL_CONNECTION_STRING_PRODUCTS }}
         path: ./user_creation.sql
+        skip-firewall-check: true
+
+    - name: Remove GitHub runner SQL firewall rule
+      if: always() && steps.sql_firewall.outcome == 'success'
+      shell: bash
+      run: |
+        az sql server firewall-rule delete \
+          --resource-group "$RG_NAME" \
+          --server "$SQL_SERVERNAME" \
+          --name "gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+          --output none
 
         
