@@ -494,20 +494,48 @@ jobs:
         uses: azure/powershell@v2
         with: 
           azPSVersion: "latest"
-          inlineScript: |        
-            # Find out what IP address is associated with the ingress controller:
-            $ingress_ip = (kubectl get services -o jsonpath='{.status.loadBalancer.ingress[0].ip}' -n default nginx-ingress-ingress-nginx-controller)
+          inlineScript: |
+            $service = "nginx-ingress-ingress-nginx-controller"
+            $namespace = "default"
+            $ingress_ip = ""
+            $ip_resource = $null
 
-            # Find out which Azure Public IP Address resource has that IP address
-            $ip_resource = Get-AzPublicIpAddress | Where { $_.IpAddress -eq $ingress_ip } | Select -ExpandProperty Id
+            # Wait for the load balancer IP and its Azure resource to become available.
+            for ($i = 0; $i -lt 60; $i++) {
+              $ingress_ip = [string](kubectl get service $service -n $namespace -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+              $ingress_ip = $ingress_ip.Trim()
+              if ($LASTEXITCODE -ne 0) {
+                throw "Could not read the ingress controller service."
+              }
 
-            # Update that IP address resource with a new FQDN label:
-            $ip = (az network public-ip update --ids $ip_resource --dns-name ${{ env.DEPLOYMENT_NAME }}) | ConvertFrom-Json
- 
-            # Spit the full FQDN out to the GitHub environment
+              if ($ingress_ip) {
+                $ip_resource = Get-AzPublicIpAddress | Where-Object { $_.IpAddress -eq $ingress_ip } | Select-Object -First 1
+                if ($ip_resource) { break }
+              }
+
+              Start-Sleep -Seconds 10
+            }
+
+            if (-not $ingress_ip) {
+              throw "Ingress service did not receive an external IP within 10 minutes."
+            }
+            if (-not $ip_resource) {
+              throw "No Azure Public IP resource found for ingress IP $ingress_ip within 10 minutes."
+            }
+
+            $ip_json = az network public-ip update --ids $ip_resource.Id --dns-name $env:DEPLOYMENT_NAME
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not assign a DNS name to ingress IP $ingress_ip."
+            }
+
+            $ip = $ip_json | ConvertFrom-Json
             $fqdn = $ip.dnsSettings.fqdn
+            if (-not $fqdn) {
+              throw "Azure did not return a DNS name for ingress IP $ingress_ip."
+            }
+
             Write-Output "Settings FQDN $fqdn on IP address $ingress_ip"
-            ("{0}={1}" -f "PRODUCTS_FQDN", $fqdn) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "PRODUCTS_FQDN=$fqdn" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Apply CertManager Namespace Manifest
         uses: Azure/k8s-deploy@v4
